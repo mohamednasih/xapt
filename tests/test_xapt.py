@@ -145,6 +145,35 @@ class XaptTest(unittest.TestCase):
             packages = projection.runtime_packages("installer", base, ["browser"])
         self.assertEqual(packages, {"browser:amd64", "libc6:amd64", "provider:amd64", "helper:all"})
 
+    def test_projection_keeps_generated_library_links_to_selected_files(self):
+        guest = self.data / "guest"
+        lib = guest / "usr/lib"
+        (lib / "provider").mkdir(parents=True)
+        (guest / "etc/alternatives").mkdir(parents=True)
+        (guest / "etc/ld.so.cache").touch()
+        (guest / "lib").symlink_to("usr/lib")
+        for name in ("selected", "unrelated"):
+            (lib / "provider" / name).write_text(name)
+            (guest / "etc/alternatives" / name).symlink_to(f"/usr/lib/provider/{name}")
+            (lib / f"{name}.so.1").symlink_to(f"/etc/alternatives/{name}")
+        snapshot = self.data / "snapshot.tar"
+        with tarfile.open(snapshot, "w") as archive:
+            archive.add(guest, arcname=".")
+
+        cache = ("selected.so.1 (libc6) => /lib/selected.so.1\n"
+                 "unrelated.so.1 (libc6) => /lib/unrelated.so.1")
+        with mock.patch.object(projection, "docker_output", side_effect=["app", cache]), \
+             mock.patch.object(projection, "runtime_packages", return_value={"app", "provider"}), \
+             mock.patch.object(projection, "package_files",
+                               side_effect=[{Path("/usr/lib/provider/selected")}, set()]):
+            commands = projection.project_runtime("installer", set(), snapshot, self.root)
+        self.assertEqual(commands, [])
+        self.assertEqual((self.root / "lib/selected.so.1").resolve(),
+                         self.root / "usr/lib/provider/selected")
+        self.assertEqual((self.root / "lib/selected.so.1").read_text(), "selected")
+        self.assertFalse(os.path.lexists(self.root / "lib/unrelated.so.1"))
+        self.assertFalse(os.path.lexists(self.root / "etc/alternatives/unrelated"))
+
     def test_apt_passes_arguments_and_status(self):
         arguments = ["--simulate", "-o", "Example::Value=two words", "install", "jq"]
         with mock.patch.object(installer, "guest"), mock.patch.object(subprocess, "run",

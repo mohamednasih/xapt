@@ -44,6 +44,14 @@ def package_files(container, packages):
     return {Path(line) for line in listing.splitlines() if line.startswith("/")}
 
 
+def cached_library_paths(container):
+    listing = docker_output("exec", container, "/sbin/ldconfig", "-p")
+    for line in listing.splitlines():
+        path = line.partition(" => ")[2]
+        if path.startswith("/"):
+            yield Path(path)
+
+
 def public_commands(entries, symlinks, owned):
     owned_targets = {inside(GUEST_ROOT, path, archive_links=symlinks) for path in owned}
     for path in entries:
@@ -74,7 +82,7 @@ def interpreter_paths(executable):
                         break
 
 
-def extract_runtime(archive, entries, symlinks, paths, stage):
+def extract_runtime(archive, entries, symlinks, paths, stage, library_paths):
     copied = set()
     links = set()
     while paths:
@@ -93,6 +101,13 @@ def extract_runtime(archive, entries, symlinks, paths, stage):
             dest.chmod(entry.mode & 0o777)
             if entry.mode & 0o111:
                 paths.update(interpreter_paths(dest))
+
+    # ldconfig and update-alternatives can create library names absent from
+    # dpkg's file lists. Keep their link chains when the provider was copied.
+    for path in library_paths:
+        chain = set()
+        if inside(GUEST_ROOT, path, chain, symlinks) in copied:
+            links.update(chain)
 
     for link in links:
         target = stage / link.relative_to(GUEST_ROOT)
@@ -117,7 +132,8 @@ def project_runtime(container, base_packages, current, stage):
         command_paths = set(public_commands(entries, symlinks, owned))
         paths.update(command_paths)
         paths.update(p for p in entries if p == Path("/etc/ld.so.conf") or p.parent == Path("/etc/ld.so.conf.d"))
-        extract_runtime(archive, entries, symlinks, paths, stage)
+        library_paths = cached_library_paths(container) if Path("/etc/ld.so.cache") in entries else ()
+        extract_runtime(archive, entries, symlinks, paths, stage, library_paths)
 
     commands = sorted({path.name for path in command_paths})
     for name in commands:
