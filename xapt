@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+"""Run xapt from a source checkout."""
+from pathlib import Path
+import sys
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+    from xapt.cli import run
+
+    run()
