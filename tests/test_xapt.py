@@ -171,12 +171,32 @@ class XaptTest(unittest.TestCase):
         bindir = cli.install_cli(self.state, SCRIPT)
         with mock.patch.object(Path, "home", return_value=self.data), \
              mock.patch.dict(os.environ, {"SHELL": "/bin/zsh", "ZDOTDIR": str(self.data)}), \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as warnings:
             cli.setup_shell(bindir)
             cli.setup_shell(bindir)
         self.assertTrue(rc.read_text().startswith(existing))
-        self.assertEqual(rc.read_text().count(str(bindir)), 1)
-        self.assertEqual((self.data / ".zshrc").read_text().count(str(bindir)), 1)
+        self.assertIn("a leading sudo is ignored for every command", warnings.getvalue())
+        for config in (rc, self.data / ".zshrc"):
+            contents = config.read_text()
+            self.assertEqual(contents.count(str(bindir)), 1)
+            self.assertEqual(contents.splitlines().count("alias apt=xapt"), 1)
+            self.assertEqual(contents.splitlines().count("alias sudo=''"), 1)
+
+    def test_pasted_commands_in_interactive_shells(self):
+        env = {**self.env, "HOME": str(self.data), "ZDOTDIR": str(self.data),
+               "SHELL": "/bin/bash", "PATH": os.defpath}
+        subprocess.run([SCRIPT, "--setup"], env=env, check=True, capture_output=True)
+        commands = "apt --xapt-help && sudo apt --xapt-help && sudo cd / && pwd"
+        for shell, flags in (("bash", ["--noprofile"]), ("zsh", ["-d"])):
+            with self.subTest(shell=shell):
+                executable = shutil.which(shell, path=env["PATH"])
+                if executable is None:
+                    self.skipTest(f"{shell} is unavailable")
+                result = subprocess.run([executable, *flags, "-ic", commands], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("Usage: xapt"), 2)
+                self.assertEqual(result.stdout.splitlines()[-1], "/")
 
     def test_setup_installs_a_standalone_cli(self):
         checkout = self.data / "checkout"
@@ -250,8 +270,15 @@ class DockerTest(unittest.TestCase):
                     subprocess.run(["docker", "volume", "rm", installer.volume_name(state)], check=True,
                                    stdout=subprocess.DEVNULL)
             stack.callback(clean)
-            subprocess.run([SCRIPT, "install", "-y", "jq"], env=env, check=True)
-            bindir = Path(tmp) / "xapt/bin"
+            subprocess.run([SCRIPT, "--setup"], env={**env, "HOME": tmp, "ZDOTDIR": tmp}, check=True)
+            bindir = state / "bin"
+            shell = ["bash", "--noprofile", "--rcfile", str(Path(tmp) / ".bashrc"), "-ic"]
+            # Fail locally if an alias is missing, before reaching the system package manager.
+            for name in ("apt", "sudo"):
+                (Path(tmp) / name).symlink_to("/bin/false")
+            shell_env = {**env, "HISTFILE": os.devnull,
+                         "PATH": os.pathsep.join((str(bindir), tmp, env["PATH"]))}
+            subprocess.run([*shell, "sudo apt install -y jq"], env=shell_env, check=True)
             self.assertEqual({p.name for p in bindir.iterdir()}, {"xapt", "jq"})
             self.assertFalse((state / "rootfs/usr/bin/apt").exists())
             self.assertFalse((state / "rootfs/var/lib/dpkg/status").exists())
@@ -290,6 +317,6 @@ bash --rcfile /run/xapt-shell/bashrc -ic 'test "$(type -t sudo)" = alias && sudo
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.assertEqual(failed.returncode, 100)
             self.assertEqual({p.name for p in bindir.iterdir()}, {"xapt", "jq", "tree"})
-            subprocess.run([SCRIPT, "remove", "-y", "jq", "tree"], env=env, check=True)
+            subprocess.run([*shell, "apt remove -y jq tree"], env=shell_env, check=True)
             self.assertEqual({p.name for p in bindir.iterdir()}, {"xapt"})
             self.assertEqual({p.name for p in (state / "rootfs").iterdir()}, {META})

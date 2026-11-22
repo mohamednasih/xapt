@@ -10,18 +10,21 @@ Installing Debian packages system-wide with APT requires root access. With xapt,
 
 ## Quick start
 
+> [!WARNING]
+> Setup aliases `apt` to `xapt` and makes `sudo` an empty alias in your interactive shell. A leading `sudo` is skipped for **every command**, so `sudo COMMAND` runs as your current user. When you need elevated privileges, use `command sudo COMMAND`.
+
 Run setup from the cloned repository.
 
 ```sh
 ./xapt --setup
 ```
 
-Open a new Bash or Zsh shell, or run the command printed by setup to use xapt in your current shell. Try installing `jq` and evaluating an expression.
+Open a new Bash or Zsh shell, or paste the lines printed by setup into your current shell. Both `apt install jq` and `sudo apt install jq` run `xapt install jq`, so you can paste either form.
 
 ```sh
-xapt install jq
+sudo apt install jq
 jq -n '6 * 7'   # prints 42
-xapt remove jq
+apt remove jq
 ```
 
 ## Install a tool with `xapt shell`

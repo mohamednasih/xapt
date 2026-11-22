@@ -20,13 +20,14 @@ from .transaction import transaction
 
 HELP = """Usage: xapt [APT arguments ...]
        xapt shell            Open the Debian installer; type exit to save changes
-       xapt --setup          Install xapt and configure the shell's PATH
+       xapt --setup          Install xapt and configure PATH and shell aliases
        xapt --libs COMMAND   Show how a native command's libraries resolve
        xapt --xapt-help      Show this help
 
 Requires Linux, Python 3.9+ and access to a local Docker engine for APT.
 Run ./xapt --setup once, then open a new Bash or Zsh shell. Other shells can
-append the printed launcher directory to PATH. Existing host commands take precedence.
+append the printed launcher directory to PATH. In configured interactive shells,
+apt runs xapt and a leading sudo is ignored for every command.
 Only tools from manually installed packages get public launchers.
 Docker keeps APT's changes in a private volume. The published tools and runtime
 libraries in your home directory run independently of the installer container.
@@ -71,17 +72,26 @@ def install_cli(state, executable):
 
 
 def setup_shell(bindir):
-    line = 'export PATH="$PATH":' + shlex.quote(str(bindir))
+    lines = [
+        'export PATH="$PATH":' + shlex.quote(str(bindir)),
+        "alias apt=xapt",
+        "alias sudo=''",
+    ]
+    print("Warning: in shells configured by xapt, apt runs xapt and a leading sudo is ignored "
+          "for every command. Use command sudo to invoke sudo explicitly.", file=sys.stderr)
     configs = [Path.home() / ".bashrc"]
     shells = (pwd.getpwuid(os.getuid()).pw_shell, os.environ.get("SHELL", ""))
-    if any(Path(shell).name == "zsh" for shell in shells):
+    if shutil.which("zsh") or any(Path(shell).name == "zsh" for shell in shells):
         configs.append(Path(os.environ.get("ZDOTDIR") or Path.home()) / ".zshrc")
     for config in configs:
         with config.open("a+", encoding="utf-8", errors="surrogateescape") as stream:
             stream.seek(0)
-            if line not in stream.read().splitlines():
-                stream.write("\n" + line + "\n")
-    print(f"Open a new shell, or run this in the current one:\n{line}")
+            existing = stream.read().splitlines()
+            missing = [line for line in lines if line not in existing]
+            if missing:
+                stream.write("\n" + "\n".join(missing) + "\n")
+    print("Open a new shell, or run these lines in the current one:")
+    print(*lines, sep="\n")
 
 
 def main():
