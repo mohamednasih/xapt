@@ -1,4 +1,6 @@
-"""Resolve paths inside the Debian package tree."""
+"""Access the installation and resolve paths inside its Debian package tree."""
+from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 
@@ -7,6 +9,16 @@ from . import Error
 
 COMMAND_DIRS = ("usr/bin", "usr/sbin", "usr/games", "bin", "sbin")
 META = ".xapt-runtime.json"
+
+
+@contextmanager
+def state_lock(state):
+    with (state / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # An uninstall may have removed this lock while we were waiting.
+        if not os.fstat(lock.fileno()).st_nlink:
+            raise Error("xapt was uninstalled while waiting for the installation lock")
+        yield
 
 
 def inside(root, path, links_seen=None, archive_links=None):

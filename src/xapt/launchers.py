@@ -1,10 +1,9 @@
 """Maintain public command links and the private interpreter search path."""
-import fcntl
 import json
 import os
 
 from . import Error
-from .paths import COMMAND_DIRS, META, inside
+from .paths import COMMAND_DIRS, META, inside, state_lock
 
 
 LINK = "../xapt"
@@ -93,8 +92,7 @@ def script_bin(root):
     # Build this private search path only when a packaged env script needs it.
     # The public PATH never includes it. Use the installation lock while reading
     # the package tree and reconciling links for simultaneous script launches.
-    with (root.parent / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with state_lock(root.parent):
         directory = root.parent / "script-bin"
         directory.mkdir(exist_ok=True)
         sync_links(directory, command_names(root))

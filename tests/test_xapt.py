@@ -1,8 +1,10 @@
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +16,7 @@ from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "xapt"
 sys.path.insert(0, str(SCRIPT.parent / "src"))
-from xapt import checkpoint, cli, installer, launchers, projection, runtime
+from xapt import Error, checkpoint, cli, installer, launchers, projection, runtime, transaction
 from xapt.paths import META
 
 
@@ -242,6 +244,191 @@ class XaptTest(unittest.TestCase):
         subprocess.run([installed, "--setup"], cwd=self.data, env=env, check=True, capture_output=True)
         self.assertEqual((self.data / ".bashrc").read_text().count(str(installed.parent)), 1)
 
+    def test_uninstall_from_installed_cli(self):
+        zdot = self.data / "zsh"
+        zdot.mkdir()
+        self.env.update(HOME=str(self.data), ZDOTDIR=str(zdot), SHELL="/bin/zsh", PATH="")
+        profile = self.data / "profile"
+        original = b"# local settings\r\nalias sudo=''\n# no final newline"
+        profile.write_bytes(original)
+        bashrc = self.data / ".bashrc"
+        bashrc.symlink_to(profile)
+        self.cli("--setup", check=True)
+        self.cli("--setup", check=True)
+        for name in ("rootfs", ".next-runtime", "installer", ".installer-work"):
+            tree = self.state / name
+            tree.mkdir()
+            (tree / "outside").symlink_to(profile)
+        private = self.state / "script-bin"
+        private.mkdir()
+        (private / "sh").symlink_to(launchers.LINK)
+        (self.state / "bin/jq").symlink_to(launchers.LINK)
+
+        self.env["ZDOTDIR"] = str(self.data)
+        subprocess.run([self.state / "bin/xapt", "--uninstall"], env=self.env, check=True,
+                       capture_output=True)
+        self.assertFalse(self.state.exists())
+        self.assertTrue(bashrc.is_symlink())
+        self.assertEqual(profile.read_bytes(), original)
+        self.assertFalse((zdot / ".zshrc").exists())
+        self.cli("--uninstall", check=True)
+        self.assertFalse(self.state.exists())
+
+    def test_uninstall_older_setup_preserves_unmanaged_files(self):
+        self.env.update(HOME=str(self.data), ZDOTDIR=str(self.data), PATH="")
+        self.state.mkdir()
+        bindir = cli.install_cli(self.state, SCRIPT)
+        (bindir / "mine").touch()
+        (bindir / "mine-link").symlink_to("mine")
+        (self.state / "notes").touch()
+        export = 'export PATH="$PATH":' + shlex.quote(str(bindir))
+        original = "alias sudo=''\n# my settings\n"
+        bashrc = self.data / ".bashrc"
+        bashrc.write_text(original + "\n" + export + "\nalias apt=xapt\n# later edit\n")
+        zshrc = self.data / ".zshrc"
+        zshrc.write_text("\n" + export + "\n# between setups\n\nalias apt=xapt\nalias sudo=''\n")
+
+        self.cli("--uninstall", check=True)
+        self.assertEqual(bashrc.read_text(), original + "# later edit\n")
+        self.assertEqual(zshrc.read_text(), "# between setups\n")
+        self.assertEqual({p.name for p in self.state.iterdir()}, {"bin", "notes"})
+        self.assertEqual({p.name for p in bindir.iterdir()}, {"mine", "mine-link"})
+
+    def test_uninstall_retries_private_docker_cleanup(self):
+        self.env.update(HOME=str(self.data), ZDOTDIR=str(self.data))
+        self.cli("--setup", check=True)
+        bashrc = self.data / ".bashrc"
+        (self.state / "installer-id").write_text("a" * 32)
+        store = installer.legacy_volume(self.state)
+        failure = subprocess.CalledProcessError(1, "docker volume rm")
+        with mock.patch.object(installer, "docker_output", return_value="stale") as listing, \
+             mock.patch.object(subprocess, "run", side_effect=[None, failure, None, None]) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                cli.uninstall(self.state)
+            self.assertEqual(installer.legacy_volume(self.state), store)
+            self.assertTrue((self.state / "bin/xapt").exists())
+            self.assertIn("alias apt=xapt", bashrc.read_text())
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.uninstall(self.state)
+        listing.assert_called_with("ps", "-aq", "--filter", "label=org.xapt.store=" + store)
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [["docker", "rm", "-f", "stale"], ["docker", "volume", "rm", "--force", store]] * 2)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(bashrc.exists())
+
+    def test_lost_volume_rebuild_and_next_query_use_home_checkpoint(self):
+        self.state.mkdir()
+        bindir = cli.install_cli(self.state, SCRIPT)
+        self.root.mkdir()
+        generation = "b" * 32
+        meta = self.root / META
+        original = json.dumps({"image": installer.IMAGE, "generation": generation, "commands": ["old"]})
+        meta.write_text(original)
+        identity = self.state / "installer-id"
+        identity.write_text("a" * 32)
+        launchers.refresh(self.root, bindir)
+        with mock.patch.object(checkpoint, "docker_output", return_value=""):
+            with self.assertRaisesRegex(Error, "--rebuild"):
+                transaction.transaction(self.state, ["list"])
+
+        def snapshot(container, source, path):
+            with tarfile.open(path, "w") as archive:
+                if path.name == "current.tar":
+                    entry = tarfile.TarInfo("./installed")
+                    entry.size = 3
+                    archive.addfile(entry, io.BytesIO(b"new"))
+
+        with contextlib.ExitStack() as stack:
+            def patch(module, name, **kwargs):
+                return stack.enter_context(mock.patch.object(module, name, **kwargs))
+            docker = patch(installer, "docker_output", side_effect=lambda cmd, *args: "c" if cmd == "run" else "")
+            patch(subprocess, "run", return_value=subprocess.CompletedProcess([], 0))
+            patch(checkpoint, "snapshot", side_effect=snapshot)
+            patch(transaction, "installed_names", return_value=set())
+            patch(transaction, "pinned_image", return_value=installer.IMAGE)
+            patch(transaction, "project_runtime", return_value=["new"])
+            apt = patch(transaction, "apt", side_effect=[100, 0, 0])
+            restore = patch(checkpoint, "restore")
+            self.assertEqual(transaction.transaction(self.state, ["--rebuild", "new"]), 100)
+            self.assertEqual(meta.read_text(), original)
+            self.assertTrue(identity.is_file())
+            self.assertTrue((bindir / "old").is_symlink())
+            self.assertEqual(transaction.transaction(self.state, ["--rebuild", "new"]), 0)
+            apt.assert_called_with("c", ["install", "-y", "--", "new"])
+            self.assertFalse(identity.exists())
+            saved = json.loads(meta.read_text())
+            directory = self.state / "installer" / saved["generation"]
+            with tarfile.open(directory / "delta.tar") as archive:
+                self.assertEqual(archive.extractfile("./installed").read(), b"new")
+            self.assertEqual((directory / "removed").read_bytes(), b"")
+            self.assertFalse((bindir / "old").is_symlink())
+            self.assertTrue((bindir / "new").is_symlink())
+            moved = self.data / "moved xapt"
+            self.state.rename(moved)
+            self.assertEqual(transaction.transaction(moved, ["list", "--installed"]), 0)
+            restore.assert_called_once_with("c", installer.STORE)
+            runs = [call.args for call in docker.call_args_list if call.args[0] == "run"]
+            self.assertEqual(len(runs), 3)
+            self.assertFalse(any("type=volume" in arg for run in runs for arg in run))
+            moved_checkpoint = moved / "installer" / saved["generation"]
+            self.assertIn(installer.mount(moved_checkpoint, installer.STORE, readonly=True)[1], runs[-1])
+            self.assertFalse((moved / ".installer-work").exists())
+
+    def test_legacy_import_preserves_files_across_docker_contexts(self):
+        self.state.mkdir()
+        identity = self.state / "installer-id"
+        identity.write_text("a" * 32)
+        generation = "b" * 32
+        store = installer.legacy_volume(self.state)
+        metadata = {"image": installer.IMAGE, "generation": generation}
+        with mock.patch.object(checkpoint, "docker_output", return_value=store):
+            mounts, saved = checkpoint.saved_mount(self.state, generation)
+        self.assertIn(f"type=volume,source={store},target={installer.STORE},readonly", mounts)
+        payload = {"delta.tar": b"tar-data", "removed": b"obsolete\0"}
+
+        def copy(container, cmd, path, stdout):
+            stdout.write(payload[Path(path).name])
+
+        with mock.patch.object(checkpoint, "guest", side_effect=copy), \
+             mock.patch.object(checkpoint, "restore") as restore, \
+             transaction.installer_workspace(self.state) as work:
+            ok = subprocess.CompletedProcess([], 0)
+            missing = subprocess.CompletedProcess([], 1)
+            with mock.patch.object(subprocess, "run", side_effect=[ok, missing]):
+                with self.assertRaisesRegex(Error, "--rebuild"):
+                    checkpoint.restore_saved("c", saved, work, self.state, metadata)
+            self.assertTrue(identity.exists())
+            self.assertFalse((self.state / "installer" / generation).exists())
+            with mock.patch.object(subprocess, "run", return_value=ok):
+                checkpoint.restore_saved("c", saved, work, self.state, metadata)
+            restore.assert_called_once_with("c", installer.IO)
+        self.assertFalse(identity.exists())
+        with mock.patch.object(checkpoint, "docker_output", side_effect=AssertionError):
+            mounts, saved = checkpoint.saved_mount(self.state, generation)
+        self.assertEqual(saved, installer.STORE)
+        directory = self.state / "installer" / generation
+        self.assertEqual(mounts, installer.mount(directory, saved, readonly=True))
+        self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, payload)
+
+    def test_local_only_base_can_be_loaded_on_an_empty_engine(self):
+        self.state.mkdir()
+        image = "sha256:" + "c" * 64
+        with transaction.installer_workspace(self.state) as work:
+            def save(cmd, check, stdout):
+                self.assertEqual(cmd, ["docker", "image", "save", image])
+                stdout.write(b"saved image")
+            with mock.patch.object(subprocess, "run", side_effect=save):
+                installer.save_local_base(self.state, image, work)
+            archive = installer.base_archive(self.state, image)
+            self.assertEqual(archive.read_bytes(), b"saved image")
+            with mock.patch.object(installer, "docker_output", side_effect=["", "c"]), \
+                 mock.patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess([], 1),
+                                                                  None, None]) as run:
+                with installer.installer_container(image, self.state, [], work):
+                    pass
+            self.assertIn(mock.call(["docker", "image", "load", "-i", archive],
+                                    check=True, stdout=subprocess.DEVNULL), run.call_args_list)
+
     def test_delta_keeps_modified_content_and_base_deletions(self):
         for name, contents in [("base", {"same": b"x", "change": b"a", "obsolete": b"c"}),
                                ("current", {"same": b"x", "change": b"b", "added": b"d"})]:
@@ -291,14 +478,10 @@ class XaptTest(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("XAPT_LIVE") == "1", "set XAPT_LIVE=1 with a local Docker engine")
 class DockerTest(unittest.TestCase):
     def test_install_run_remove(self):
-        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
-            env = {**os.environ, "XDG_DATA_HOME": tmp}
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "XDG_DATA_HOME": tmp, "HOME": tmp, "ZDOTDIR": tmp,
+                   "DOCKER_CONFIG": os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))}
             state = Path(tmp) / "xapt"
-            def clean():
-                if (state / "installer-id").exists():
-                    subprocess.run(["docker", "volume", "rm", installer.volume_name(state)], check=True,
-                                   stdout=subprocess.DEVNULL)
-            stack.callback(clean)
             subprocess.run([SCRIPT, "--setup"], env={**env, "HOME": tmp, "ZDOTDIR": tmp}, check=True)
             bindir = state / "bin"
             shell = ["bash", "--noprofile", "--rcfile", str(Path(tmp) / ".bashrc"), "-ic"]
@@ -320,6 +503,9 @@ class DockerTest(unittest.TestCase):
             for lib in ("libjq", "libc.so"):
                 self.assertRegex(listing, re.escape(lib) + r"\S* => " + re.escape(tmp) + "/xapt/rootfs/")
             saved = (state / "rootfs" / META).read_bytes()
+            archive = state / "installer" / json.loads(saved)["generation"] / "delta.tar"
+            self.assertTrue(tarfile.is_tarfile(archive))
+            self.assertFalse((state / "installer-id").exists())
             query = subprocess.check_output([SCRIPT, "list", "--installed"], env=env, text=True)
             self.assertIn("jq/", query)
             self.assertEqual((state / "rootfs" / META).read_bytes(), saved)
@@ -349,3 +535,7 @@ bash --rcfile /run/xapt-shell/bashrc -ic 'test "$(type -t sudo)" = alias && sudo
             subprocess.run([*shell, "apt remove -y jq tree"], env=shell_env, check=True)
             self.assertEqual({p.name for p in bindir.iterdir()}, {"xapt"})
             self.assertEqual({p.name for p in (state / "rootfs").iterdir()}, {META})
+            subprocess.run([SCRIPT, "install", "-y", "jq"], env=env, check=True)
+            subprocess.run([bindir / "xapt", "--uninstall"], env=env, check=True)
+            self.assertFalse(state.exists())
+            self.assertFalse((Path(tmp) / ".bashrc").exists())

@@ -1,16 +1,16 @@
 """Coordinate installer checkpoints and publication of the matching host runtime."""
 import ctypes
+from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
-import tempfile
+import uuid
 
-from . import checkpoint
+from . import Error, checkpoint
 from .installer import (
-    IMAGE, IO, apt, apt_inputs, installer_container, installer_shell,
-    mount, pinned_image, volume_name,
+    IMAGE, IO, STORE, apt, apt_inputs, installer_container, installer_shell,
+    mount, pinned_image, save_local_base,
 )
 from .launchers import check_link, refresh
 from .paths import META
@@ -40,18 +40,38 @@ def discard_tree(path, image):
             path.rmdir()
 
 
-def publish_runtime(container, base_packages, current, stage, root, image):
-    commands = project_runtime(container, base_packages, current, stage)
+@contextmanager
+def installer_workspace(state):
+    # The state lock is held. Reclaim scratch archives from interrupted runs.
+    work = state / ".installer-work"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(mode=0o700)
+    try:
+        yield work
+    finally:
+        shutil.rmtree(work)
+
+
+def publish_runtime(container, base_packages, work, stage, root, image):
+    commands = project_runtime(container, base_packages, work / "current.tar", stage)
     bindir = root.parent / "bin"
     for name in commands:
         check_link(bindir / name)
 
-    generation = checkpoint.save(container)
+    generation = uuid.uuid4().hex
     metadata = {"image": image, "generation": generation, "commands": commands}
     (stage / META).write_text(json.dumps(metadata))
-    swap_tree(stage, root)
+    save_local_base(root.parent, image, work)
+    checkpoint.save(work, root.parent, generation)
+    try:
+        swap_tree(stage, root)
+    except OSError:
+        shutil.rmtree(root.parent / "installer" / generation)
+        raise
+    (root.parent / "installer-id").unlink(missing_ok=True)
     refresh(root, bindir)
-    checkpoint.prune(container, generation)
+    checkpoint.prune(root.parent, generation)
 
 
 def transaction(state, args):
@@ -59,24 +79,35 @@ def transaction(state, args):
     metadata = root / META
     legacy = root.is_dir() and not metadata.exists()
     previous = json.loads(metadata.read_text()) if metadata.exists() else {}
-    image = previous.get("image", IMAGE)
-    store = volume_name(state)
+    rebuild = bool(args and args[0] == "--rebuild")
+    if rebuild:
+        if len(args) < 2 or any(not name or name.startswith("-") for name in args[1:]):
+            raise Error("usage: xapt --rebuild PACKAGE [PACKAGE ...]")
+        if not previous:
+            raise Error("there is no recorded installer to rebuild; use xapt install PACKAGE")
+        if checkpoint.home_checkpoint(state, previous["generation"]):
+            raise Error("the home-directory checkpoint is available; use xapt install PACKAGE")
+        args = ["install", "-y", "--", *args[1:]]
+    image = IMAGE if rebuild else previous.get("image", IMAGE)
     mounts, forwarded = apt_inputs(args or [])
+    saved = None
+    if previous and not rebuild:
+        checkpoint_mount, saved = checkpoint.saved_mount(state, previous["generation"])
+        mounts.extend(checkpoint_mount)
+        if saved == STORE:
+            # A killed publisher may have left an unreferenced archive using home quota.
+            checkpoint.prune(state, previous["generation"])
     if legacy:
         mounts.extend(mount(root, "/run/xapt-legacy", readonly=True))
 
     stage = state / ".next-runtime"
-    with tempfile.TemporaryDirectory(prefix="xapt-") as temporary:
-        work = Path(temporary)
-        with installer_container(image, store, mounts, work) as container:
+    with installer_workspace(state) as work:
+        with installer_container(image, state, mounts, work) as container:
             discard_tree(stage, image)
-            saved = None
-            if previous:
-                saved = checkpoint.saved_checkpoint(container, store, previous["generation"])
-                if args and args[0] in ("list", "show", "search", "depends", "rdepends", "policy"):
-                    checkpoint.restore(container, saved)
-                    refresh(root, state / "bin")
-                    return apt(container, forwarded)
+            if saved and args and args[0] in ("list", "show", "search", "depends", "rdepends", "policy"):
+                checkpoint.restore_saved(container, saved, work, state, previous)
+                refresh(root, state / "bin")
+                return apt(container, forwarded)
 
             pinned = pinned_image(container)
             base_packages = installed_names(container)
@@ -84,7 +115,7 @@ def transaction(state, args):
             current = work / "current.tar"
             checkpoint.snapshot(container, "/", base)
             if saved:
-                checkpoint.restore(container, saved)
+                checkpoint.restore_saved(container, saved, work, state, previous)
             elif legacy:
                 checkpoint.snapshot(container, "/run/xapt-legacy", current)
                 checkpoint.make_delta(base, current, work)
@@ -95,13 +126,15 @@ def transaction(state, args):
                 result = installer_shell(container)
             elif args is not None:
                 result = apt(container, forwarded)
+                if rebuild and result:
+                    return result
 
             checkpoint.snapshot(container, "/", current)
             checkpoint.make_delta(base, current, work)
             base.unlink()
             stage.mkdir()
             try:
-                publish_runtime(container, base_packages, current, stage, root, pinned)
+                publish_runtime(container, base_packages, work, stage, root, pinned)
             finally:
                 discard_tree(stage, image)
             return result

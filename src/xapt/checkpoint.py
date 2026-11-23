@@ -1,12 +1,12 @@
 """Save and restore installer changes relative to the base image."""
 import os
 import re
+import shutil
 import subprocess
 import tarfile
-import uuid
 
 from . import Error
-from .installer import IO, STORE, guest
+from .installer import IO, STORE, docker_output, guest, legacy_volume, mount, save_local_base
 
 
 TRANSIENT = ("dev", "proc", "sys", "run", "tmp", ".dockerenv", "etc/hosts",
@@ -69,13 +69,66 @@ def make_delta(base_path, current_path, work):
                     delta.addfile(entry)
 
 
-def saved_checkpoint(container, store, generation):
+FILES = ("delta.tar", "removed")
+MISSING = ("the saved installer checkpoint is unavailable. Restore it from backup or run "
+           "xapt --rebuild PACKAGE... with the packages to reinstall")
+
+
+def home_checkpoint(state, generation):
     if not re.fullmatch("[0-9a-f]{32}", generation):
         raise Error("invalid installer checkpoint")
-    saved = STORE + "/" + generation
-    if subprocess.run(["docker", "exec", container, "test", "-f", saved + "/delta.tar"]).returncode:
-        raise Error(f"missing installer checkpoint in Docker volume {store}; check the Docker context")
-    return saved
+    directory = state / "installer" / generation
+    if all((directory / name).is_file() for name in FILES):
+        return directory
+    return None
+
+
+def saved_mount(state, generation):
+    directory = home_checkpoint(state, generation)
+    if directory is not None:
+        return mount(directory, STORE, readonly=True), STORE
+    if (state / "installer" / generation).exists():
+        raise Error(MISSING)
+
+    store = legacy_volume(state)
+    if store is None:
+        raise Error(MISSING)
+    # Mounting a missing named volume would create an empty one on this engine.
+    volumes = docker_output("volume", "ls", "-q", "--filter", "name=" + store)
+    if store not in volumes.splitlines():
+        raise Error(f"legacy volume {store} was not found on this Docker engine; " + MISSING)
+    return ["--mount", f"type=volume,source={store},target={STORE},readonly"], STORE + "/" + generation
+
+
+def save(work, state, generation):
+    # Finish both files before a single rename makes this checkpoint available.
+    directory = state / "installer"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    pending = work / "checkpoint"
+    pending.mkdir(mode=0o700)
+    for name in FILES:
+        (work / name).rename(pending / name)
+    pending.rename(directory / generation)
+
+
+def restore_saved(container, saved, work, state, metadata):
+    if saved == STORE:
+        restore(container, saved)
+        return
+
+    # Restore the imported bytes before committing the home copy and retiring the legacy ID.
+    for name in FILES:
+        source = saved + "/" + name
+        found = subprocess.run(["docker", "exec", container, "test", "-f", source])
+        if found.returncode == 1:
+            raise Error("legacy Docker volume is missing its checkpoint; " + MISSING)
+        found.check_returncode()
+        with (work / name).open("wb") as output:
+            guest(container, "cat", source, stdout=output)
+    restore(container, IO)
+    save_local_base(state, metadata["image"], work)
+    save(work, state, metadata["generation"])
+    (state / "installer-id").unlink(missing_ok=True)
 
 
 def restore(container, directory):
@@ -84,16 +137,8 @@ def restore(container, directory):
           'tar --xattrs --numeric-owner -xpf "$1/delta.tar"', "xapt", directory)
 
 
-def save(container):
-    generation = uuid.uuid4().hex
-    guest(container, "sh", "-ec",
-          'mkdir "$1/$2"; cp "$3/delta.tar" "$3/removed" "$1/$2/"',
-          "xapt", STORE, generation, IO)
-    return generation
-
-
-def prune(container, generation):
+def prune(state, generation):
     """Remove obsolete checkpoints only after publication of the new runtime."""
-    guest(container, "find", STORE, "-mindepth", "1", "-maxdepth", "1",
-          "-type", "d", "-regextype", "posix-extended", "-regex", ".*/[0-9a-f]{32}",
-          "!", "-name", generation, "-exec", "rm", "-rf", "--", "{}", "+")
+    for entry in (state / "installer").iterdir():
+        if entry.name != generation and re.fullmatch("[0-9a-f]{32}", entry.name) and entry.is_dir():
+            shutil.rmtree(entry)

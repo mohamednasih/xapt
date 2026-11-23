@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import uuid
 
 from . import Error
 
@@ -25,12 +24,10 @@ def mount(source, target, readonly=False):
     return ["--mount", data.getvalue().rstrip("\r\n")]
 
 
-def volume_name(state):
+def legacy_volume(state):
     identity = state / "installer-id"
     if not identity.exists():
-        pending = state / "installer-id.new"
-        pending.write_text(uuid.uuid4().hex + "\n")
-        pending.replace(identity)
+        return None
     token = identity.read_text().strip()
     if not re.fullmatch("[0-9a-f]{32}", token):
         raise Error("invalid xapt installer identity")
@@ -45,17 +42,39 @@ def guest(container, *args, **options):
     return subprocess.run(["docker", "exec", container, *args], check=True, **options)
 
 
-@contextmanager
-def installer_container(image, store, mounts, work):
+def remove_installer_containers(label):
     # The caller holds the state lock, so any surviving installer is stale.
-    label = "org.xapt.store=" + store
     existing = docker_output("ps", "-aq", "--filter", "label=" + label)
     if existing:
         subprocess.run(["docker", "rm", "-f", *existing.splitlines()], check=True,
                        stdout=subprocess.DEVNULL)
+
+
+def remove_installer(state):
+    if (state / ".installer-work/docker-active").is_file():
+        remove_installer_containers("org.xapt.home=" + str(state))
+    store = legacy_volume(state)
+    if store is not None:
+        remove_installer_containers("org.xapt.store=" + store)
+        subprocess.run(["docker", "volume", "rm", "--force", store], check=True,
+                       stdout=subprocess.DEVNULL)
+
+
+@contextmanager
+def installer_container(image, state, mounts, work):
+    label = "org.xapt.home=" + str(state)
+    remove_installer_containers(label)
+    archive = base_archive(state, image)
+    if archive and archive.is_file():
+        cached = subprocess.run(["docker", "image", "inspect", image],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if cached.returncode:
+            subprocess.run(["docker", "image", "load", "-i", archive], check=True,
+                           stdout=subprocess.DEVNULL)
+    # Uninstall can reclaim a detached container if this process is killed.
+    (work / "docker-active").touch()
     container = docker_output(
-        "run", "-d", "--rm", "--label", label, *mounts, *mount(work, IO),
-        "--mount", f"type=volume,source={store},target={STORE}",
+        "run", "-d", "--rm", "--label", label, *mounts, *mount(work, IO, readonly=True),
         "--entrypoint", "/bin/sleep", image, "infinity",
     )
     try:
@@ -68,6 +87,23 @@ def pinned_image(container):
     image = docker_output("inspect", "--format", "{{.Image}}", container)
     digests = json.loads(docker_output("image", "inspect", "--format", "{{json .RepoDigests}}", image))
     return next((digest for digest in digests or [] if "debian@" in digest), image)
+
+
+def base_archive(state, image):
+    # Registry digests can be pulled on any engine. A bare image ID is local.
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        return state / "installer" / ("base-" + image.removeprefix("sha256:") + ".tar")
+    return None
+
+
+def save_local_base(state, image, work):
+    archive = base_archive(state, image)
+    if archive and not archive.exists():
+        archive.parent.mkdir(mode=0o700, exist_ok=True)
+        pending = work / "base-image.tar"
+        with pending.open("wb") as output:
+            subprocess.run(["docker", "image", "save", image], check=True, stdout=output)
+        pending.rename(archive)
 
 
 def apt_inputs(args):

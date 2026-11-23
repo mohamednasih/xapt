@@ -39,3 +39,17 @@ $ tree -L 1 .
 ```
 
 Run `xapt --xapt-help` for more options.
+
+## Where xapt keeps packages
+
+xapt keeps your tools in `~/.local/share/xapt/rootfs` and the matching APT checkpoint in `~/.local/share/xapt/installer`. If you set `XDG_DATA_HOME`, both live under `$XDG_DATA_HOME/xapt`. Back up the whole xapt directory together. Each package operation uses a temporary Docker container on a local engine with access to that directory. A fresh engine can pull the pinned Debian image, or load xapt's saved copy of a local-only image.
+
+Older versions kept the checkpoint in a Docker volume. After updating with `./xapt --setup`, run `xapt list --installed` on the original Docker engine to import it into your home directory. The import reads the old volume and leaves it available as a backup.
+
+If the old checkpoint is lost, your published tools can still run. Use `xapt --rebuild PACKAGE [PACKAGE ...]` to create a fresh installer from the Debian packages you name. For example, `xapt --rebuild jq tree` replaces the published selection with those packages after installation succeeds. To recover exact package versions or custom changes made in `xapt shell`, restore the original checkpoint from a backup.
+
+## Uninstall xapt
+
+Run `xapt --uninstall` to permanently remove xapt, its packages and its installer checkpoint. Use the same `XDG_DATA_HOME` you used to install packages. For an older installation that still uses a Docker volume, run `./xapt --uninstall` from the updated checkout on the original Docker engine.
+
+Uninstall also removes the PATH entry and aliases added by setup. If an older version configured Zsh in a custom `ZDOTDIR`, use that setting so xapt can find the original `.zshrc`. Open a new terminal afterward so the changes take effect.
