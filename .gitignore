@@ -1,19 +1,6 @@
-# Python bytecode and virtual environments
-__pycache__/
-*.py[co]
-/.venv/
-/venv/
-
-# Test and coverage output
-.pytest_cache/
-.coverage
-.coverage.*
-/htmlcov/
-
-# Python build artifacts
+# Local build artifacts
 /build/
 /dist/
-*.egg-info/
 
 # Local project notes
 /notes/

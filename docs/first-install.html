@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A proposed xapt design for letting container APT recognize host packages on the first install and keep new packages in a user's home directory.">
+  <title>When jq is already installed · xapt design note</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f7f7f1;
+      --ink: #192e29;
+      --muted: #475e56;
+      --rule: #c8d2c9;
+      --green: #186347;
+      --sans: "Inter", system-ui, sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 1rem/1.65 var(--sans); }
+    .wrap { width: min(69rem, 100% - 3rem); margin-inline: auto; }
+    a { color: var(--green); text-underline-offset: .2em; }
+    a:hover { text-decoration-thickness: .14em; }
+    :focus-visible { outline: 3px solid #bc580c; outline-offset: 4px; }
+    code, .wordmark { font-family: var(--mono); }
+    code { font-size: .92em; overflow-wrap: anywhere; }
+    p { margin: 0 0 .85rem; }
+    p:last-child { margin-bottom: 0; }
+    .skip { position: absolute; left: 1rem; top: -5rem; padding: .5rem; background: white; }
+    .skip:focus { top: 1rem; z-index: 1; }
+    header .wrap, nav { display: flex; align-items: center; gap: 1.25rem; }
+    header .wrap { justify-content: space-between; min-height: 4.6rem; border-bottom: 1px solid var(--rule); }
+    .wordmark { font-size: 1.55rem; font-weight: 750; letter-spacing: -.06em; text-decoration: none; }
+    nav a { color: var(--muted); font-size: .9rem; }
+    .intro { padding-block: clamp(2.5rem, 6vw, 5.2rem); }
+    .intro small { color: var(--green); font-weight: 650; }
+    h1, h2, h3 { line-height: 1.12; margin: 0; }
+    h1 { margin: .5rem 0 1rem; font-size: clamp(2.6rem, 6vw, 5.2rem); letter-spacing: -.065em; }
+    h1 code { font-size: .94em; }
+    .lede { max-width: 51rem; font-size: clamp(1.1rem, 2.2vw, 1.4rem); color: var(--muted); line-height: 1.5; }
+    figure { margin: 0; padding: clamp(1.4rem, 4vw, 3rem); background: #183b31; color: #f1f7ee; }
+    figcaption { color: #c3e2cc; font-size: .88rem; font-weight: 600; margin-bottom: 1.6rem; }
+    .layers { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; gap: 1rem; align-items: center; }
+    .layer { align-self: stretch; border-top: 2px solid #91c7a5; padding-top: .7rem; }
+    .layer strong { display: block; font-size: 1.05rem; }
+    .layer span { display: block; color: #d3e2d8; font-size: .9rem; margin-top: .4rem; }
+    .operator { color: #b0d7bd; font: 1.4rem var(--mono); }
+    .section { display: grid; grid-template-columns: minmax(11rem, 1fr) minmax(0, 2.5fr); gap: 2.5rem;
+      border-bottom: 1px solid var(--rule); padding-block: clamp(2rem, 5vw, 3.6rem); scroll-margin-top: 1rem; }
+    h2 { font-size: clamp(1.55rem, 3.4vw, 2.2rem); letter-spacing: -.045em; }
+    h3 { font-size: 1.12rem; letter-spacing: -.02em; margin-bottom: .4rem; }
+    .body { max-width: 46rem; min-width: 0; }
+    .body > h3:not(:first-child) { margin-top: 1.45rem; }
+    ol { margin: 0; padding-left: 1.4rem; }
+    li { padding-left: .35rem; }
+    li + li { margin-top: 1rem; }
+    li::marker { color: var(--green); font-weight: 700; }
+    .ref { font-size: .88em; white-space: normal; }
+    .command { margin: .8rem 0; padding: .7rem 1rem; background: #e4ece3; border-left: 3px solid var(--green); }
+    details { border-top: 1px solid var(--rule); }
+    details:last-of-type { border-bottom: 1px solid var(--rule); }
+    summary { cursor: pointer; padding: .75rem .2rem; font-weight: 650; color: var(--green); }
+    summary:hover { background: #eaf0e7; }
+    details p { padding: 0 .3rem .85rem 1.25rem; }
+    footer { padding-block: 1.6rem 3rem; }
+    @media (max-width: 680px) {
+      .wrap { width: calc(100% - 2rem); }
+      nav { gap: .8rem; }
+      .layers, .section { grid-template-columns: 1fr; gap: 1.1rem; }
+      .layers { gap: .55rem; }
+      .operator { line-height: 1; }
+      .section { padding-block: 2rem; }
+    }
+    @media print {
+      body { font-size: 10pt; background: white; color: black; }
+      .wrap { width: 100%; }
+      header, footer, .skip { display: none; }
+      .intro, .section { padding-block: 1rem; }
+      .section { display: block; }
+      h2 { margin-bottom: .8rem; }
+      h1, h2, h3, summary { break-after: avoid; }
+      figure { background: white; color: black; border: 1px solid; padding: 1rem; break-inside: avoid; }
+      figcaption, .layer span, .operator { color: black; }
+      details::details-content { display: contents; content-visibility: visible; }
+    }
+  </style>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to design note</a>
+  <header>
+    <div class="wrap">
+      <a class="wordmark" href="#top" aria-label="xapt, back to the top">xapt</a>
+      <nav aria-label="Contents">
+        <a href="#setup">Setup</a>
+        <a href="#install">First install</a>
+        <a href="#limits">Limits</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="wrap">
+    <div class="intro">
+      <small>Proposed installer design</small>
+      <h1>When <code>jq</code> is already installed</h1>
+      <p class="lede">Your machine already has <code>jq</code>. On the very first <code>xapt install jq</code>, APT inside Docker should recognize that installation. Packages you add later should live in your home directory.</p>
+    </div>
+
+    <figure aria-labelledby="layers-caption">
+      <figcaption id="layers-caption">How APT and Bash would see the same filesystem</figcaption>
+      <div class="layers">
+        <div class="layer"><strong>Host snapshot</strong><span>Read-only package records, installed files, and libraries from one point in time.</span></div>
+        <span class="operator" aria-label="plus">+</span>
+        <div class="layer"><strong>Home directory</strong><span>Writable changes, including new tools and their updated package records.</span></div>
+        <span class="operator" aria-label="equals">=</span>
+        <div class="layer"><strong>Installer root <code>/</code></strong><span>One view in which APT reads package status and Bash can run the corresponding commands.</span></div>
+      </div>
+    </figure>
+
+    <section class="section" aria-labelledby="problem-title">
+      <h2 id="problem-title">Why a fresh image would install it again</h2>
+      <div class="body">
+        <p>The archived Python version (<code>v0.1.0</code>) started a temporary Debian installer and restored its own saved package state on later runs. On the first run, APT saw the packages supplied by its image. A host installation of <code>jq</code> had no entry in that database.</p>
+        <p>A custom image with APT, <code>dpkg</code>, their dependencies, and your repository settings could fetch packages from the right places. It would still need the host’s installed-package records to recognize <code>jq</code>. Bash finding an executable on <code>PATH</code> cannot tell APT which version owns that file.</p>
+      </div>
+    </section>
+
+    <section class="section" id="setup" aria-labelledby="setup-title">
+      <h2 id="setup-title">What first setup would save</h2>
+      <div class="body">
+        <ol>
+          <li><strong>Copy the initial configuration into your home directory.</strong> Keep all official and third-party sources, including their enabled or disabled state. Preserve <code>/etc/apt/</code>, referenced signing keys such as those under <code>/usr/share/keyrings/</code>, and applicable <code>/etc/dpkg/</code> settings. Later installs use this saved configuration. <a class="ref" href="https://manpages.debian.org/bookworm/apt/sources.list.5.en.html">Debian repository configuration</a></li>
+          <li><strong>Obtain a consistent baseline.</strong> The snapshot must include the host’s <code>/var/lib/dpkg/</code> database and the corresponding package files. For <code>jq</code>, that includes <code>/usr/bin/jq</code>, its loader, and its libraries. Copying only <code>/var/lib/dpkg/status</code> can answer a read-only inventory query, but using it as a fresh image’s active database can make APT assume missing dependencies are present. <a class="ref" href="https://manpages.debian.org/bookworm/dpkg/dpkg.1.en.html">Debian package states</a></li>
+          <li><strong>Give each container the same installation root.</strong> Combine the read-only baseline with a persistent writable layer under <code>~/.local/share/xapt/</code>. Place the saved configuration at its expected paths in that view. APT runs against the merged root. New files and updates to existing records go to the home layer. <a class="ref" href="https://docs.kernel.org/filesystems/overlayfs.html#upper-and-lower">How Linux merges filesystem layers</a></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section" id="install" aria-labelledby="install-title">
+      <h2 id="install-title">The first install</h2>
+      <div class="body">
+        <p>For a plain <code>xapt install jq</code>, the proposed installer would run this command inside the merged root. APT makes the package decision.</p>
+        <div class="command"><code>apt-get install --no-upgrade jq</code></div>
+        <p><code>--no-upgrade</code> keeps an already-installed, explicitly requested package at its current version, even when a newer one is available. A package that is missing can still be installed with its dependencies. <a class="ref" href="https://manpages.debian.org/bookworm/apt/apt-get.8.en.html#no-upgrade">APT install options</a></p>
+        <details open>
+          <summary>The host already has the jq package</summary>
+          <p>APT reads the installed version from the baseline and skips downloading or unpacking another copy of <code>jq</code>. Back in your normal shell, <code>jq</code> continues to resolve to the host executable.</p>
+        </details>
+        <details>
+          <summary>The package is missing</summary>
+          <p>APT resolves dependencies using the merged package database and saved repositories. It installs the missing files and records the new versions in the home layer. After the temporary container exits, the next installer sees those records. A home-directory launcher would let the host shell run a newly installed tool with its matching runtime.</p>
+        </details>
+        <details>
+          <summary>Setup can only read your home directory</summary>
+          <p>The design needs a matching host snapshot supplied somewhere readable, such as your home directory. Without it, APT in a fresh image cannot determine whether the host has <code>jq</code>. Setup should report the missing input so you know why host package reuse is unavailable.</p>
+        </details>
+      </div>
+    </section>
+
+    <section class="section" id="limits" aria-labelledby="limits-title">
+      <h2 id="limits-title">Practical limits</h2>
+      <div class="body">
+        <h3>Mounts need readable inputs</h3>
+        <p>A Docker bind mount exposes a path on the machine running the Docker engine. A home directory is sufficient for storing xapt’s changes. Initial host configuration, keys, and package files still need to be readable by the installer or supplied as an authorized copy. A local repository referenced by a file path also needs its package files. <a class="ref" href="https://docs.docker.com/engine/storage/bind-mounts/#considerations-and-constraints">Docker bind mounts</a></p>
+        <h3>A snapshot represents one moment</h3>
+        <p>If someone installs a package on the host tomorrow, yesterday’s snapshot still reflects yesterday’s system. Refreshing that baseline while preserving your own installed packages needs a separate design. Linux OverlayFS expects its underlying trees to stay stable while mounted. Support for the writable layer also depends on the home filesystem and mount permissions. <a class="ref" href="https://docs.kernel.org/filesystems/overlayfs.html#changes-to-underlying-filesystems">Linux OverlayFS constraints</a></p>
+        <h3>Running a tool outside Docker takes another step</h3>
+        <p>Bash inside the installer sees the merged tree. Your regular shell sees the host and your home directory. A launcher for a new native executable needs access to its matching loader and libraries after Docker exits. Scripts may need interpreters, and programs that expect services or files at fixed system paths can need additional setup.</p>
+      </div>
+    </section>
+    <section class="section" aria-labelledby="check-title">
+      <h2 id="check-title">How to tell it works</h2>
+      <div class="body">
+        <p>Start with a host where APT records <code>jq</code> as installed and a fresh xapt home. The first <code>xapt install jq</code> should report that the package is already installed and create no new copy of its executable. Then install a tool absent from the snapshot, such as <code>tree</code>. After the container exits, <code>tree --version</code> should work in a new host shell, and a second xapt install should recognize the saved version.</p>
+        <p>These are acceptance checks for the proposed Go implementation. A compatible host snapshot and writable mount still need to be demonstrated on the target machine.</p>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap"><a href="#top">Back to top ↑</a></footer>
+</body>
+</html>
