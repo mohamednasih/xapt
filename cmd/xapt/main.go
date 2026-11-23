@@ -15,7 +15,7 @@ import (
 )
 
 const usage = `Usage: xapt [APT arguments ...]
-       xapt --install [--snapshot DIR] [--host-root DIR] [--image IMAGE]
+       xapt --install [--no-shell-config] [--snapshot DIR] [--host-root DIR] [--image IMAGE]
                                Install xapt for your user (--setup is an alias)
        xapt shell              Open the container shell. Exit to publish host commands.
        xapt --libs COMMAND     Show libraries used by a published command
@@ -30,6 +30,27 @@ Use xapt --help for APT's own help.`
 type interrupted syscall.Signal
 
 func (s interrupted) Error() string { return syscall.Signal(s).String() }
+
+func stateDirectory() (string, error) {
+	if state := os.Getenv("XAPT_STATE_DIR"); state != "" {
+		if !filepath.IsAbs(state) {
+			return "", errors.New("XAPT_STATE_DIR must be absolute")
+		}
+		return filepath.Clean(state), nil
+	}
+	home := os.Getenv("XDG_DATA_HOME")
+	if home == "" {
+		dir, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		home = filepath.Join(dir, ".local", "share")
+	}
+	if !filepath.IsAbs(home) {
+		return "", errors.New("XDG_DATA_HOME must be absolute")
+	}
+	return filepath.Join(home, "xapt"), nil
+}
 
 func main() {
 	err := run(os.Args[1:])
@@ -73,18 +94,10 @@ func run(args []string) error {
 	if slices.Equal(args, []string{"__publish"}) && exe == "/xapt-runner" {
 		return publish()
 	}
-	home := os.Getenv("XDG_DATA_HOME")
-	if home == "" {
-		dir, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		home = filepath.Join(dir, ".local", "share")
+	state, err := stateDirectory()
+	if err != nil {
+		return err
 	}
-	if !filepath.IsAbs(home) {
-		return errors.New("XDG_DATA_HOME must be absolute")
-	}
-	state := filepath.Join(home, "xapt")
 	if len(args) > 0 {
 		switch args[0] {
 		case "--prune":
@@ -97,6 +110,7 @@ func run(args []string) error {
 			return errors.New("usage: xapt --prune [--dry-run]")
 		case "--install", "--setup":
 			flags := flag.NewFlagSet("xapt "+args[0], flag.ContinueOnError)
+			noShellConfig := flags.Bool("no-shell-config", false, "create the activation file without editing shell startup files")
 			snapshot := flags.String("snapshot", "", "trusted package filesystem snapshot")
 			host := flags.String("host-root", "/", "root from which to try importing host repositories")
 			image := flags.String("image", "", "base and helper image (auto-detected on first setup)")
@@ -112,7 +126,7 @@ func run(args []string) error {
 			if err := setup(state, *snapshot, *host, *image); err != nil {
 				return err
 			}
-			return configureCommand(exe, state, true)
+			return configureCommand(exe, state, !*noShellConfig)
 		case "--libs":
 			if len(args) != 2 {
 				return errors.New("usage: xapt --libs COMMAND")

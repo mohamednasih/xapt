@@ -44,7 +44,7 @@ func inRoot(args ...string) (string, error) {
 }
 
 func canonical(root *os.Root, guestPath string) (string, error) {
-	path, err := inRoot("readlink", "-e", "--", guestPath)
+	path, err := inRoot("readlink", "-m", "--", guestPath)
 	if err != nil {
 		return "", err
 	}
@@ -67,17 +67,31 @@ func copyFile(input *os.File, dest string, mode os.FileMode) error {
 	return errors.Join(err, out.Close())
 }
 
-func copyGuest(root *os.Root, path, dest string, mode os.FileMode) error {
-	src, err := canonical(root, path)
+type publisher struct {
+	root      *os.Root
+	apps      *os.Root
+	layers    []*os.Root
+	libraries map[string]string // guest path to a staged copy in this generation
+}
+
+func (p *publisher) stageLibrary(path, dest string) error {
+	if staged, ok := p.libraries[path]; ok {
+		return os.Link(staged, dest)
+	}
+	src, err := canonical(p.root, path)
 	if err != nil {
 		return err
 	}
-	f, err := root.Open(src)
+	f, err := p.root.Open(src)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return copyFile(f, dest, mode)
+	if err := copyFile(f, dest, 0755); err != nil {
+		return err
+	}
+	p.libraries[path] = dest
+	return nil
 }
 
 type library struct{ name, path string }
@@ -119,7 +133,7 @@ func libraries(list string) ([]library, error) {
 // env the packaged utility on PATH and let env parse its own -S arguments.
 type shebang struct{ Interpreter, Argument string }
 
-func stageScript(root *os.Root, f *os.File, dir string, depth int) (bool, error) {
+func (p *publisher) stageScript(f *os.File, dir string, depth int) (bool, error) {
 	var header [256]byte
 	n, err := f.ReadAt(header[:], 0)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -139,11 +153,11 @@ func stageScript(root *os.Root, f *os.File, dir string, depth int) (bool, error)
 	if !filepath.IsAbs(interpreter) {
 		return false, nil
 	}
-	rel, err := canonical(root, interpreter)
+	rel, err := canonical(p.root, interpreter)
 	if err != nil {
 		return false, nil
 	}
-	if ok, err := stageTool(root, interpreter, rel, filepath.Join(dir, "interpreter"), depth+1); err != nil || !ok {
+	if ok, err := p.stageTool(interpreter, rel, filepath.Join(dir, "interpreter"), depth+1, nil); err != nil || !ok {
 		return false, err
 	}
 	if interpreter == "/usr/bin/env" {
@@ -157,12 +171,12 @@ func stageScript(root *os.Root, f *os.File, dir string, depth int) (bool, error)
 		if utility != "" && filepath.IsLocal(utility) && filepath.Base(utility) == utility {
 			target, err := inRoot("sh", "-c", `command -v -- "$1"`, "xapt", utility)
 			if err == nil && filepath.IsAbs(target) {
-				rel, err := canonical(root, target)
+				rel, err := canonical(p.root, target)
 				if err != nil {
 					return false, err
 				}
 				envDir := filepath.Join(dir, "env")
-				ok, err := stageTool(root, target, rel, filepath.Join(envDir, "tools", utility), depth+1)
+				ok, err := p.stageTool(target, rel, filepath.Join(envDir, "tools", utility), depth+1, nil)
 				if err != nil || !ok {
 					return false, err
 				}
@@ -185,20 +199,40 @@ func stageScript(root *os.Root, f *os.File, dir string, depth int) (bool, error)
 	return true, copyFile(f, filepath.Join(dir, "program"), 0755)
 }
 
-func stageTool(root *os.Root, path, rel, dir string, depth int) (bool, error) {
-	f, err := root.Open(rel)
+func (p *publisher) stageTool(path, rel, dir string, depth int, paths []string) (bool, error) {
+	f, err := p.root.Open(rel)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
 	obj, err := elf.NewFile(f)
 	if err != nil {
-		return stageScript(root, f, dir, depth)
+		ok, err := p.stageScript(f, dir, depth)
+		if ok && err == nil && paths != nil && appPayloadPath(rel) {
+			err = p.linkAppProgram(rel, filepath.Join(dir, "program"))
+		}
+		return ok, err
+	}
+	// Electron uses /proc/self/exe to locate its resources and to start child
+	// processes. Invoking ld.so as the executable gives it the loader's path.
+	if appPayloadPath(rel) && slices.Contains(paths, "/"+filepath.Dir(rel)+"/resources/app.asar") {
+		return true, p.linkAppProgram(rel, filepath.Join(dir, "native-app"))
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "lib"), 0755); err != nil {
 		return false, err
 	}
-	if err := copyFile(f, filepath.Join(dir, "program"), 0755); err != nil {
+	program := filepath.Join(dir, "program")
+	if paths != nil && appPayloadPath(rel) {
+		if err := p.stageAppEntry(rel); err != nil {
+			return false, err
+		}
+		// A native executable also appears in the package tree. Both names
+		// can share its inode within this generation.
+		err = os.Link(filepath.Join(p.apps.Name(), rel), program)
+	} else {
+		err = copyFile(f, program, 0755)
+	}
+	if err != nil {
 		return false, err
 	}
 	for _, segment := range obj.Progs {
@@ -213,7 +247,7 @@ func stageTool(root *os.Root, path, rel, dir string, depth int) (bool, error) {
 		if !filepath.IsAbs(loader) || len(data) > 4096 {
 			return false, fmt.Errorf("invalid ELF interpreter for %s", path)
 		}
-		if err := copyGuest(root, loader, filepath.Join(dir, "loader"), 0755); err != nil {
+		if err := p.stageLibrary(loader, filepath.Join(dir, "loader")); err != nil {
 			return false, err
 		}
 		list, err := inRoot(loader, "--list", path)
@@ -226,7 +260,7 @@ func stageTool(root *os.Root, path, rel, dir string, depth int) (bool, error) {
 		}
 		for _, lib := range libs {
 			dest := filepath.Join(dir, "lib", lib.name)
-			if err := copyGuest(root, lib.path, dest, 0755); err != nil {
+			if err := p.stageLibrary(lib.path, dest); err != nil {
 				return false, err
 			}
 		}
@@ -314,6 +348,11 @@ func hasLoader(dir string) (bool, error) {
 }
 
 func launch(dir string, argv []string) error {
+	if app, err := filepath.EvalSymlinks(filepath.Join(dir, "native-app")); err == nil {
+		return syscall.Exec(app, argv, os.Environ())
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	dir, argv, err := interpreterCommand(dir, argv)
 	if err != nil {
 		return err
@@ -348,6 +387,57 @@ func linkRunner(dest string) error {
 	return os.Link(runner, dest)
 }
 
+var commandDirs = []string{"/usr/bin", "/usr/sbin", "/usr/games", "/bin", "/sbin"}
+
+// A postinst can create a public symlink (often through /etc/alternatives)
+// that dpkg-query -L omits. Resolve links in the guest, then match their
+// targets against the selected packages' ownership lists.
+func publicCommandLinks(root *os.Root) (map[string][]string, error) {
+	byTarget := make(map[string][]string)
+	var links []string
+	for _, dir := range commandDirs {
+		entries, err := fs.ReadDir(root.FS(), strings.TrimPrefix(dir, "/"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 {
+				links = append(links, filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+	for batch := range slices.Chunk(links, 256) {
+		output, err := inRoot(append([]string{"readlink", "-mz", "--"}, batch...)...)
+		if err != nil {
+			return nil, err
+		}
+		targets := strings.Split(strings.TrimSuffix(output, "\x00"), "\x00")
+		if len(targets) != len(batch) {
+			return nil, errors.New("could not resolve public command links")
+		}
+		for i, target := range targets {
+			byTarget[target] = append(byTarget[target], batch[i])
+		}
+	}
+	return byTarget, nil
+}
+
+// The package owns the target of a post-install alternative, while dpkg's
+// file list may omit the command name that the user types.
+func packageCommands(paths []string, linksByTarget map[string][]string) []string {
+	var commands []string
+	for _, path := range paths {
+		if slices.Contains(commandDirs, filepath.Dir(path)) {
+			commands = append(commands, path)
+		}
+		commands = append(commands, linksByTarget[path]...)
+	}
+	return commands
+}
+
 func publish() error {
 	base, err := os.ReadFile("/baseline/var/lib/dpkg/status")
 	if err != nil {
@@ -358,18 +448,11 @@ func publish() error {
 		return err
 	}
 	baseline := installed(base)
-	manual, err := inRoot("apt-mark", "showmanual")
-	if err != nil {
-		return err
-	}
-	selected := make(map[string]bool)
-	for _, pkg := range strings.Fields(manual) {
-		selected[pkg] = true
-	}
+	// A metapackage can own no commands itself. Its dependencies are part
+	// of the installed filesystem and stay published until dpkg removes them.
 	var packages []string
 	for name, version := range installed(current) {
-		short, _, _ := strings.Cut(name, ":")
-		if (selected[short] || selected[name]) && baseline[name] != version {
+		if baseline[name] != version {
 			packages = append(packages, name)
 		}
 	}
@@ -382,21 +465,44 @@ func publish() error {
 	if err := os.MkdirAll("/out/bin", 0755); err != nil {
 		return err
 	}
+	links, err := publicCommandLinks(root)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll("/out/apps", 0755); err != nil {
+		return err
+	}
+	apps, err := os.OpenRoot("/out/apps")
+	if err != nil {
+		return err
+	}
+	defer apps.Close()
+	p := publisher{root: root, apps: apps, libraries: make(map[string]string)}
+	for _, path := range []string{"/xapt-upper", "/baseline"} {
+		layer, err := os.OpenRoot(path)
+		if err == nil {
+			defer layer.Close()
+			p.layers = append(p.layers, layer)
+		}
+	}
 	for _, pkg := range packages {
 		listing, err := inRoot("dpkg-query", "-L", pkg)
 		if err != nil {
 			return err
 		}
 		paths := strings.Split(listing, "\n")
-		for _, path := range paths {
-			if !slices.Contains([]string{"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/games"}, filepath.Dir(path)) {
-				continue
-			}
+		if err := p.stagePackageFiles(paths); err != nil {
+			return fmt.Errorf("publish files from %s: %w", pkg, err)
+		}
+		for _, path := range packageCommands(paths, links) {
 			name := filepath.Base(path)
 			if name == "xapt" {
 				continue
 			}
 			rel, err := canonical(root, path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue // A dpkg path exclusion or an inactive link can leave a listed path absent.
+			}
 			if err != nil {
 				return err
 			}
@@ -412,19 +518,23 @@ func publish() error {
 				continue
 			}
 			dir := filepath.Join("/out/tools", name)
-			ok, err := stageTool(root, path, rel, dir, 0)
+			ok, err := p.stageTool(path, rel, dir, 0, paths)
 			if err != nil {
-				return err
+				return fmt.Errorf("publish %s from %s: %w", path, pkg, err)
 			}
 			if ok {
-				if err := stageAppScript(root, rel, dir, paths); err != nil {
-					return err
-				}
 				if err := linkRunner(active); err != nil {
 					return err
 				}
 			} else {
 				fmt.Fprintln(os.Stderr, "xapt: launcher unavailable for", path)
+				// A partial interpreter chain may have provided the first
+				// copy of a library. Its directory is about to disappear.
+				for lib, staged := range p.libraries {
+					if strings.HasPrefix(staged, dir+"/") {
+						delete(p.libraries, lib)
+					}
+				}
 				if err := os.RemoveAll(dir); err != nil {
 					return err
 				}

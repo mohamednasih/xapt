@@ -73,6 +73,20 @@ func TestEmbeddedKeyAndContinuation(t *testing.T) {
 	}
 }
 
+func TestPackageCommandsIncludesPostinstLinksToOwnedFiles(t *testing.T) {
+	// dpkg-query -L lists the native binary, but update-alternatives creates
+	// the public command only after the package has been unpacked.
+	files := []string{"/opt/Signal/signal-desktop", "/opt/Signal/resources/app.asar", "/usr/bin/helper"}
+	activeLinks := map[string][]string{
+		"/opt/Signal/signal-desktop": {"/usr/bin/signal-desktop"},
+		"/opt/another/client":        {"/usr/bin/another-client"},
+	}
+	want := []string{"/usr/bin/signal-desktop", "/usr/bin/helper"}
+	if got := packageCommands(files, activeLinks); !slices.Equal(got, want) {
+		t.Fatalf("public commands = %q, want %q", got, want)
+	}
+}
+
 func TestLoaderListingAndHeldBaseline(t *testing.T) {
 	list := "linux-vdso.so.1 (0x123)\nlibc.so.6 => /private lib/libc.so.6 (0x234)\n/lib64/ld-linux.so => /runtime/loader (0x345)"
 	libs, err := libraries(list)
@@ -147,6 +161,7 @@ func TestSetupWithoutSnapshot(t *testing.T) {
 	if image == "" {
 		t.Skip("set XAPT_TEST_IMAGE to exercise rootless Docker")
 	}
+	t.Setenv("XAPT_STATE_DIR", "")
 	host := t.TempDir()
 	const status = "Package: jq\nStatus: install ok installed\nArchitecture: all\nVersion: 7\nDescription: host fixture\n"
 	if err := put(host, "var/lib/dpkg/status", []byte(status), 0644); err != nil {

@@ -55,6 +55,38 @@ func saveRecord(state string, record commandRecord) error {
 	return os.Rename(f.Name(), filepath.Join(state, "command.json"))
 }
 
+func shellQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
+}
+
+// The subshell keeps the PATH-building variables out of the user's shell.
+// Keep host commands ahead of package launchers, including after switching states.
+func writeActivation(state, cliDir string) error {
+	script := fmt.Sprintf(`# Source this file in the shell that will run xapt.
+PATH=$(
+    cli=%s
+    packages=%s
+    result=$cli
+    remaining=${PATH:+$PATH:}
+    while [ -n "$remaining" ]; do
+        entry=${remaining%%%%:*}
+        remaining=${remaining#*:}
+        case "$entry" in
+            "$cli"|"$packages") continue ;;
+        esac
+        if [ -n "${XAPT_STATE_DIR-}" ] && [ "$entry" = "$XAPT_STATE_DIR/published/current/bin" ]; then
+            continue
+        fi
+        result="$result:$entry"
+    done
+    printf '%%s' "$result:$packages"
+)
+export PATH
+export XAPT_STATE_DIR=%s
+`, shellQuote(cliDir), shellQuote(filepath.Join(state, "published/current/bin")), shellQuote(state))
+	return replaceShellFile(filepath.Join(state, "activate"), script, 0600)
+}
+
 func configureCommand(exe, state string, configureShell bool) error {
 	lock, err := lockDir(state)
 	if err != nil {
@@ -79,8 +111,16 @@ func configureCommand(exe, state string, configureShell bool) error {
 	}
 	record.ownedPath = identity(dest, fi)
 	record.CreatedDirs = append(record.CreatedDirs, created...)
-	if err := saveRecord(state, record); err != nil || !configureShell {
+	if err := saveRecord(state, record); err != nil {
 		return err
+	}
+	if err := writeActivation(state, filepath.Dir(dest)); err != nil {
+		return err
+	}
+	activation := shellQuote(filepath.Join(state, "activate"))
+	fmt.Fprintf(os.Stderr, "To activate xapt in this shell, run\n  . %s\n", activation)
+	if !configureShell {
+		return nil
 	}
 
 	home, err := os.UserHomeDir()
@@ -95,8 +135,7 @@ func configureCommand(exe, state string, configureShell bool) error {
 	if _, err := exec.LookPath("zsh"); err == nil || filepath.Base(os.Getenv("SHELL")) == "zsh" {
 		configs = append(configs, filepath.Join(zdot, ".zshrc"))
 	}
-	quote := func(path string) string { return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'" }
-	pathLine := "export PATH=\"$PATH\":" + quote(filepath.Dir(dest)) + ":" + quote(filepath.Join(state, "published/current/bin"))
+	sourceLine := "if [ -r " + activation + " ]; then . " + activation + "; fi"
 	fmt.Fprintln(os.Stderr, "In configured Bash and Zsh shells, apt runs xapt and a leading sudo is ignored for every command. Use command sudo to invoke sudo explicitly.")
 	for _, path := range configs {
 		actual, err := filepath.EvalSymlinks(path)
@@ -113,7 +152,7 @@ func configureCommand(exe, state string, configureShell bool) error {
 		// Earlier xapt releases appended this exact stanza for the same state.
 		// Adopt it as a unit, leaving pre-existing standalone aliases user-owned.
 		oldBin := filepath.Join(state, "bin")
-		for _, bin := range []string{oldBin, quote(oldBin)} {
+		for _, bin := range []string{oldBin, shellQuote(oldBin)} {
 			legacy := "export PATH=\"$PATH\":" + bin + "\nalias apt=xapt\nalias sudo=''\n"
 			entry := shellBlock{path, legacy, false}
 			if strings.Contains("\n"+string(data), "\n"+legacy) && !slices.Contains(record.Shell, entry) {
@@ -125,7 +164,7 @@ func configureCommand(exe, state string, configureShell bool) error {
 		}
 		lines := strings.Split(string(data), "\n")
 		var add []string
-		for _, line := range []string{pathLine, "alias apt=xapt", "alias sudo=''"} {
+		for _, line := range []string{sourceLine, "alias apt=xapt", "alias sudo=''"} {
 			if !slices.Contains(lines, line) {
 				add = append(add, line)
 			}
@@ -300,7 +339,7 @@ func uninstall(state string) error {
 	// os.CreateTemp and os.MkdirTemp append decimal digits to these prefixes.
 	// A process killed during setup recording or a rebuild can leave one behind.
 	for _, entry := range entries {
-		for _, prefix := range []string{".command-", ".rebuild-"} {
+		for _, prefix := range []string{".command-", ".rebuild-", ".xapt-shell-"} {
 			if suffix, ok := strings.CutPrefix(entry.Name(), prefix); ok && suffix != "" && strings.Trim(suffix, "0123456789") == "" {
 				names = append(names, entry.Name())
 			}
@@ -317,7 +356,7 @@ func uninstall(state string) error {
 			return err
 		}
 	}
-	for _, file := range []string{"command.json", "state.json"} {
+	for _, file := range []string{"activate", "command.json", "state.json"} {
 		if err := os.Remove(filepath.Join(state, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -397,6 +436,13 @@ func showLibraries(state, name string) error {
 	}
 	dir, err := filepath.EvalSymlinks(filepath.Join(state, "published/current/tools", name))
 	if err != nil {
+		return err
+	}
+	if app, err := filepath.EvalSymlinks(filepath.Join(dir, "native-app")); err == nil {
+		cmd := exec.Command("ldd", "--", app)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run()
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	dir, _, err = interpreterCommand(dir, []string{name})

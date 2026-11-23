@@ -11,62 +11,61 @@ import (
 	"syscall"
 )
 
-// A command in /usr/bin can be a link to a vendor's wrapper under /opt.
-// Such wrappers use their real filename to locate sibling programs and data.
-func stageAppScript(root *os.Root, rel, tool string, listing []string) error {
-	parts := strings.SplitN(rel, "/", 3)
-	if len(parts) != 3 || parts[0] != "opt" {
-		return nil
+// The dpkg manifest defines which files to copy. Limit the shared application
+// tree to program and data directories, excluding configuration and live state.
+func appPayloadPath(name string) bool {
+	top, _, _ := strings.Cut(name, "/")
+	switch top {
+	case "usr", "opt", "bin", "sbin", "lib", "lib32", "lib64", "libx32":
+		return filepath.Clean(name) == name
 	}
-	if _, err := os.Stat(filepath.Join(tool, "shebang.json")); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	const apps = "/out/apps"
-	if err := os.MkdirAll(apps, 0755); err != nil {
-		return err
-	}
-	out, err := os.OpenRoot(apps)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	var layers []*os.Root
-	for _, path := range []string{"/xapt-upper", "/baseline"} {
-		layer, err := os.OpenRoot(path)
-		if err == nil {
-			defer layer.Close()
-			layers = append(layers, layer)
-		}
-	}
-	prefix := "opt/" + parts[1] + "/"
-	// Include the resolved entry even if dpkg only lists its public symlink.
-	if err := stageAppEntry(root, out, layers, rel, prefix); err != nil {
-		return err
-	}
-	for _, path := range listing {
-		name, ok := strings.CutPrefix(path, "/")
-		if !ok || !strings.HasPrefix(name, prefix) || filepath.Clean(name) != name {
-			continue
-		}
-		if err := stageAppEntry(root, out, layers, name, prefix); err != nil {
-			return fmt.Errorf("publish %s: %w", path, err)
-		}
-	}
-	target, err := filepath.Rel(tool, filepath.Join(apps, rel))
-	if err != nil {
-		return err
-	}
-	program := filepath.Join(tool, "program")
-	if err := os.Remove(program); err != nil {
-		return err
-	}
-	return os.Symlink(target, program)
+	return false
 }
 
-func stageAppEntry(root, out *os.Root, layers []*os.Root, name, prefix string) error {
-	info, err := root.Lstat(name)
+// A package with no public command can still supply another package's runtime.
+func (p *publisher) stagePackageFiles(paths []string) error {
+	for _, path := range paths {
+		name, ok := strings.CutPrefix(path, "/")
+		if !ok || !appPayloadPath(name) {
+			continue
+		}
+		if err := p.stageAppEntry(name); err != nil {
+			return fmt.Errorf("stage %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// Include the resolved entry even if dpkg only lists its public symlink.
+func (p *publisher) linkAppProgram(rel, link string) error {
+	if err := p.stageAppEntry(rel); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
+		return err
+	}
+	target, err := filepath.Rel(filepath.Dir(link), filepath.Join(p.apps.Name(), rel))
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(link); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Symlink(target, link); err != nil {
+		return err
+	}
+	info, err := os.Stat(link)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return fmt.Errorf("published launcher target is not executable: /%s", rel)
+	}
+	return nil
+}
+
+func (p *publisher) stageAppEntry(name string) error {
+	info, err := p.root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil // dpkg can list optional files removed after installation.
 	}
@@ -74,15 +73,15 @@ func stageAppEntry(root, out *os.Root, layers []*os.Root, name, prefix string) e
 		return err
 	}
 	if info.IsDir() {
-		return out.MkdirAll(name, 0755)
+		return p.apps.MkdirAll(name, 0755)
 	}
-	if _, err := out.Lstat(name); err == nil {
+	if _, err := p.apps.Lstat(name); err == nil {
 		return nil // Another public command may share the same payload.
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	parent := filepath.Dir(name)
-	if err := out.MkdirAll(parent, 0755); err != nil {
+	if err := p.apps.MkdirAll(parent, 0755); err != nil {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
@@ -93,30 +92,40 @@ func stageAppEntry(root, out *os.Root, layers []*os.Root, name, prefix string) e
 			return err
 		}
 		target := strings.TrimPrefix(resolved, "/")
-		if target != strings.TrimSuffix(prefix, "/") && !strings.HasPrefix(target, prefix) {
-			return nil // External targets do not belong to this application tree.
+		if !appPayloadPath(target) {
+			return nil
 		}
 		link, err := filepath.Rel(parent, target)
 		if err != nil {
 			return err
 		}
-		return out.Symlink(link, name)
+		return p.apps.Symlink(link, name)
 	}
 	if !info.Mode().IsRegular() {
 		return nil
 	}
-	src, err := root.Open(name)
+	src, err := p.root.Open(name)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	dst, err := out.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	dst, err := p.apps.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
-	err = copyAppFile(src, dst, layers, name)
+	// Private runtimes can contain tens of thousands of small modules.
+	// Copy these directly, reserving external reflink probes for large files.
+	if info.Size() < 128*1024 {
+		_, err = io.Copy(dst, src)
+	} else {
+		err = copyAppFile(src, dst, p.layers, name)
+	}
 	if err == nil {
 		err = dst.Chmod(info.Mode().Perm())
+	}
+	if err == nil {
+		// Packaged Python bytecode validates the source file's timestamp.
+		err = p.apps.Chtimes(name, info.ModTime(), info.ModTime())
 	}
 	return errors.Join(err, dst.Close())
 }

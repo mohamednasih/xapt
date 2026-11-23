@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -122,20 +121,14 @@ func installCommand(exe, state string, created *[]ownedPath) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if strings.ContainsRune(dir, os.PathListSeparator) || strings.ContainsRune(state, os.PathListSeparator) {
+		return "", errors.New("xapt command and state directory names must be representable in PATH (no colon)")
+	}
 	dest := filepath.Join(dir, "xapt")
 	if err := copyCommand(exe, dest); err != nil {
 		return "", err
 	}
 	fmt.Fprintln(os.Stderr, "Installed xapt at", dest)
-	found, err := exec.LookPath("xapt")
-	want, statErr := os.Stat(dest)
-	if err == nil && statErr == nil {
-		if actual, err := os.Stat(found); err == nil && os.SameFile(want, actual) {
-			return dest, nil
-		}
-	}
-	// The child process cannot change PATH in the caller's shell.
-	fmt.Fprintf(os.Stderr, "To use this copy in your shell, run\n  export PATH='%s'${PATH:+\":$PATH\"}\n", strings.ReplaceAll(dir, "'", "'\\''"))
 	return dest, nil
 }
 
