@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -95,8 +96,8 @@ func checkPruneCandidate(dir, name string, retired bool) error {
 
 // A Linux write lease succeeds only when the inode has no other open users.
 // Hold all leases together so that an active program cannot move between two
-// files while they are being checked. This covers pre-upgrade launchers, mmap
-// users and programs that close inherited file descriptors.
+// files while they are being checked. Some filesystems allow leases on mapped
+// files, so referencedGenerations also checks visible mappings.
 type generationLeases []*os.File
 
 func (held generationLeases) close() {
@@ -193,9 +194,8 @@ func retireGeneration(dir, retired string, dryRun bool) error {
 	return os.Rename(dir, retired)
 }
 
-// A shell can also be sitting in a generation without running any of its
-// executables. Honor directory references visible through the user's procfs.
-// Kernel lease checks on regular files work independently of proc visibility.
+// Honor working directories, open descriptors and memory mappings visible
+// through the user's procfs. Keep the independent lease checks for racing opens.
 func referencedGenerations(published string) (map[string]bool, error) {
 	root, err := filepath.EvalSymlinks(published)
 	if err != nil {
@@ -241,6 +241,15 @@ func referencedGenerations(published string) (map[string]bool, error) {
 		}
 		base := filepath.Join("/proc", proc.Name())
 		record(filepath.Join(base, "cwd"))
+		// A loaded library can outlive its file descriptor. The first slash
+		// starts the absolute pathname, which may itself contain spaces.
+		if maps, err := os.ReadFile(filepath.Join(base, "maps")); err == nil {
+			for line := range bytes.SplitSeq(maps, []byte{'\n'}) {
+				if i := bytes.IndexByte(line, '/'); i >= 0 {
+					recordPath(string(line[i:]))
+				}
+			}
+		}
 		fdDir := filepath.Join(base, "fd")
 		fds, _ := os.ReadDir(fdDir)
 		for _, fd := range fds {

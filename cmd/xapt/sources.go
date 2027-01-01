@@ -202,18 +202,28 @@ func importConfig(upper string, source, base *os.Root, seenKeys map[string][]byt
 		if err != nil {
 			continue
 		}
-		content := strings.ReplaceAll(string(data), "\r\n", "\n")
 		separator := "\n"
 		if ext == ".sources" {
 			separator = "\n\n"
 		}
+		// A final newline is not part of a deb822 stanza. Split incoming
+		// and saved entries identically so the last stanza compares equally.
+		entries := func(data []byte) []string {
+			content := strings.ReplaceAll(string(data), "\r\n", "\n")
+			return strings.Split(strings.Trim(content, "\n"), separator)
+		}
 		var valid []string
 		complete := true
-		for _, entry := range strings.Split(content, separator) {
+		for _, entry := range entries(data) {
 			if strings.TrimSpace(entry) == "" {
 				continue
 			}
-			if err := importEntry(entry, upper, source, base, seenKeys); err != nil {
+			active := entry
+			if ext == ".list" {
+				// Validate only the active text, but retain the original comment.
+				active, _, _ = strings.Cut(entry, "#")
+			}
+			if err := importEntry(active, upper, source, base, seenKeys); err != nil {
 				if _, ok := err.(*skipSource); !ok {
 					return err
 				}
@@ -230,7 +240,7 @@ func importConfig(upper string, source, base *os.Root, seenKeys map[string][]byt
 			// Keep previously working entries and retain the readable additions.
 			prior, err := os.ReadFile(filepath.Join(upper, file))
 			if err == nil {
-				for _, saved := range strings.Split(strings.TrimSpace(string(prior)), separator) {
+				for _, saved := range entries(prior) {
 					if saved != "" && !slices.Contains(valid, saved) {
 						valid = append(valid, saved)
 					}

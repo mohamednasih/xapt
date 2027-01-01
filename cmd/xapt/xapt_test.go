@@ -11,16 +11,44 @@ import (
 	"testing"
 )
 
+func TestRepositoryInlineComments(t *testing.T) {
+	host, upper := t.TempDir(), t.TempDir()
+	const file = "etc/apt/sources.list"
+	const good = "deb https://example.invalid/debian stable main # previously file:/mnt/old [signed-by=/old.gpg]\n"
+	const bad = "deb file:/mnt/missing stable main # unavailable\n"
+	if err := put(host, file, []byte(good+bad), 0644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := importConfig(upper, root, root, map[string][]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(upper, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != good {
+		t.Fatalf("got %q, want %q", data, good)
+	}
+}
+
 func TestPartialRepositoryImport(t *testing.T) {
 	host := t.TempDir()
 	upper := t.TempDir()
 	const file = "etc/apt/sources.list.d/vendor.sources"
 	const key = "etc/apt/keyrings/vendor.gpg"
 	const saved = "Types: deb\nURIs: https://old.example\nSuites: stable\nComponents: main"
+	const shared = "Types: deb\nURIs: https://shared.example\nSuites: stable\nComponents: main"
 	const good = "Types: deb\nURIs: https://new.example\nSuites: stable\nComponents: main\nSigned-By: /" + key
 	const bad = "Types: deb\nURIs: https://skipped.example\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/missing.gpg"
 	for _, f := range []struct{ root, name, text string }{
-		{upper, file, saved}, {host, file, good + "\n\n" + bad + "\n"}, {host, key, "readable key"},
+		{upper, file, saved + "\n\n" + shared + "\n"},
+		{host, file, good + "\n\n" + bad + "\n\n" + shared + "\n"},
+		{host, key, "readable key"},
 	} {
 		if err := put(f.root, f.name, []byte(f.text), 0644); err != nil {
 			t.Fatal(err)
@@ -38,7 +66,8 @@ func TestPartialRepositoryImport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), good) || !strings.Contains(string(data), saved) || strings.Contains(string(data), bad) {
+	if strings.Count(string(data), shared) != 1 || !strings.Contains(string(data), good) ||
+		!strings.Contains(string(data), saved) || strings.Contains(string(data), bad) {
 		t.Fatalf("wrong active sources: %s", data)
 	}
 	data, err = os.ReadFile(filepath.Join(upper, key))
@@ -136,6 +165,42 @@ func TestDefaultImage(t *testing.T) {
 	}
 }
 
+func TestAPTCommandEffects(t *testing.T) {
+	for _, tc := range []struct {
+		args             []string
+		workdir, indexes bool
+	}{
+		{nil, false, false},
+		{[]string{"search", "install"}, false, false},
+		{[]string{"search", "upgrade"}, false, false},
+		{[]string{"search", "download"}, false, false},
+		{[]string{"search", "source"}, false, false},
+		{[]string{"-q", "show", "download"}, false, false},
+		{[]string{"install", "--", "source"}, false, true},
+		{[]string{"-o", "Acquire::Retries=2", "download", "tree"}, true, true},
+		{[]string{"--option=Acquire::Retries=2", "source", "tree"}, true, true},
+		{[]string{"--config-file", "download", "search", "tree"}, false, false},
+		{[]string{"-t", "stable", "-y", "install", "tree"}, false, true},
+		{[]string{"--simulate", "full-upgrade"}, false, true},
+		{[]string{"reinstall", "tree"}, false, true},
+		{[]string{"upgrade", "--help"}, false, false},
+		{[]string{"--version", "download"}, false, false},
+	} {
+		mounts, forwarded, err := aptInputs(tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(forwarded, tc.args) {
+			t.Errorf("%q: forwarded %q", tc.args, forwarded)
+		}
+		workdir := len(mounts) == 2 && strings.Contains(mounts[1], "target=/xapt-work")
+		if workdir != tc.workdir || needsIndexes(tc.args) != tc.indexes {
+			t.Errorf("%q: mounts %q, indexes %t; want workdir %t, indexes %t",
+				tc.args, mounts, needsIndexes(tc.args), tc.workdir, tc.indexes)
+		}
+	}
+}
+
 func TestAPTInputsPreserveArguments(t *testing.T) {
 	dir := t.TempDir()
 	deb := filepath.Join(dir, "tool with spaces.deb")
@@ -152,6 +217,33 @@ func TestAPTInputsPreserveArguments(t *testing.T) {
 	want[4] = "/run/xapt-input/4/tool with spaces.deb"
 	if !slices.Equal(forwarded, want) || !slices.Equal(args, original) || len(mounts) != 2 || !strings.Contains(mounts[1], "readonly") {
 		t.Fatalf("mounts %q, forwarded %q, original %q", mounts, forwarded, args)
+	}
+}
+
+func TestAPTInputsResolveSymlinkBeforeParent(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("packages/current", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("packages/current", "latest"); err != nil {
+		t.Fatal(err)
+	}
+	// Cleaning latest/.. before following the link would select the wrong archive.
+	for _, path := range []string{"tool.deb", "packages/tool.deb"} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := bind(filepath.Join(dir, "packages/tool.deb"), "/xapt-input/1/tool.deb", true)
+	for _, arg := range []string{"latest/../tool.deb", dir + "/latest/../tool.deb"} {
+		mounts, _, err := aptInputs([]string{"install", arg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(mounts, []string{"--mount", want}) {
+			t.Errorf("%s: got %q, want mount %q", arg, mounts, want)
+		}
 	}
 }
 
