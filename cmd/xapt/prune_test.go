@@ -10,7 +10,7 @@ import (
 )
 
 func TestPruneKeepsCurrentAndMappedLegacyFiles(t *testing.T) {
-	state := t.TempDir()
+	state := filepath.Join(t.TempDir(), "xapt-data")
 	if err := put(state, "state.json", []byte(`{"Format":1,"ID":"00112233445566778899aabbccddeeff","Image":"local"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +65,14 @@ func TestPruneKeepsCurrentAndMappedLegacyFiles(t *testing.T) {
 			syscall.Munmap(mem)
 		}
 	}()
+	// Check procfs detection even on filesystems where a lease alone suffices.
+	refs, err := referencedGenerations(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !refs[filepath.Base(busy)] {
+		t.Fatal("mapped library missing from process references")
+	}
 	if err := prune(state, true); err != nil {
 		t.Fatal(err)
 	}

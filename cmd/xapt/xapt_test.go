@@ -155,6 +155,33 @@ func TestAPTInputsPreserveArguments(t *testing.T) {
 	}
 }
 
+func TestAPTInputsResolveSymlinkBeforeParent(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("packages/current", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("packages/current", "latest"); err != nil {
+		t.Fatal(err)
+	}
+	// Cleaning latest/.. before following the link would select the wrong archive.
+	for _, path := range []string{"tool.deb", "packages/tool.deb"} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := bind(filepath.Join(dir, "packages/tool.deb"), "/xapt-input/1/tool.deb", true)
+	for _, arg := range []string{"latest/../tool.deb", dir + "/latest/../tool.deb"} {
+		mounts, _, err := aptInputs([]string{"install", arg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(mounts, []string{"--mount", want}) {
+			t.Errorf("%s: got %q, want mount %q", arg, mounts, want)
+		}
+	}
+}
+
 // Run this regression with XAPT_TEST_IMAGE set to a local Debian or Ubuntu image.
 func TestSetupWithoutSnapshot(t *testing.T) {
 	image := os.Getenv("XAPT_TEST_IMAGE")

@@ -138,9 +138,14 @@ func aptInputs(args []string) (mounts, forwarded []string, err error) {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		source, err := filepath.Abs(arg)
-		if err != nil {
-			return nil, nil, err
+		// Abs and Join would collapse symlink/.. before following the link.
+		source := arg
+		if !filepath.IsAbs(source) {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return nil, nil, err
+			}
+			source = cwd + "/" + source
 		}
 		source, err = filepath.EvalSymlinks(source)
 		if err != nil {
