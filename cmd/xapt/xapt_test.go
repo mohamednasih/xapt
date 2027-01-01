@@ -11,16 +11,44 @@ import (
 	"testing"
 )
 
+func TestRepositoryInlineComments(t *testing.T) {
+	host, upper := t.TempDir(), t.TempDir()
+	const file = "etc/apt/sources.list"
+	const good = "deb https://example.invalid/debian stable main # previously file:/mnt/old [signed-by=/old.gpg]\n"
+	const bad = "deb file:/mnt/missing stable main # unavailable\n"
+	if err := put(host, file, []byte(good+bad), 0644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := importConfig(upper, root, root, map[string][]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(upper, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != good {
+		t.Fatalf("got %q, want %q", data, good)
+	}
+}
+
 func TestPartialRepositoryImport(t *testing.T) {
 	host := t.TempDir()
 	upper := t.TempDir()
 	const file = "etc/apt/sources.list.d/vendor.sources"
 	const key = "etc/apt/keyrings/vendor.gpg"
 	const saved = "Types: deb\nURIs: https://old.example\nSuites: stable\nComponents: main"
+	const shared = "Types: deb\nURIs: https://shared.example\nSuites: stable\nComponents: main"
 	const good = "Types: deb\nURIs: https://new.example\nSuites: stable\nComponents: main\nSigned-By: /" + key
 	const bad = "Types: deb\nURIs: https://skipped.example\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/missing.gpg"
 	for _, f := range []struct{ root, name, text string }{
-		{upper, file, saved}, {host, file, good + "\n\n" + bad + "\n"}, {host, key, "readable key"},
+		{upper, file, saved + "\n\n" + shared + "\n"},
+		{host, file, good + "\n\n" + bad + "\n\n" + shared + "\n"},
+		{host, key, "readable key"},
 	} {
 		if err := put(f.root, f.name, []byte(f.text), 0644); err != nil {
 			t.Fatal(err)
@@ -38,7 +66,8 @@ func TestPartialRepositoryImport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), good) || !strings.Contains(string(data), saved) || strings.Contains(string(data), bad) {
+	if strings.Count(string(data), shared) != 1 || !strings.Contains(string(data), good) ||
+		!strings.Contains(string(data), saved) || strings.Contains(string(data), bad) {
 		t.Fatalf("wrong active sources: %s", data)
 	}
 	data, err = os.ReadFile(filepath.Join(upper, key))
