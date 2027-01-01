@@ -136,6 +136,42 @@ func TestDefaultImage(t *testing.T) {
 	}
 }
 
+func TestAPTCommandEffects(t *testing.T) {
+	for _, tc := range []struct {
+		args             []string
+		workdir, indexes bool
+	}{
+		{nil, false, false},
+		{[]string{"search", "install"}, false, false},
+		{[]string{"search", "upgrade"}, false, false},
+		{[]string{"search", "download"}, false, false},
+		{[]string{"search", "source"}, false, false},
+		{[]string{"-q", "show", "download"}, false, false},
+		{[]string{"install", "--", "source"}, false, true},
+		{[]string{"-o", "Acquire::Retries=2", "download", "tree"}, true, true},
+		{[]string{"--option=Acquire::Retries=2", "source", "tree"}, true, true},
+		{[]string{"--config-file", "download", "search", "tree"}, false, false},
+		{[]string{"-t", "stable", "-y", "install", "tree"}, false, true},
+		{[]string{"--simulate", "full-upgrade"}, false, true},
+		{[]string{"reinstall", "tree"}, false, true},
+		{[]string{"upgrade", "--help"}, false, false},
+		{[]string{"--version", "download"}, false, false},
+	} {
+		mounts, forwarded, err := aptInputs(tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(forwarded, tc.args) {
+			t.Errorf("%q: forwarded %q", tc.args, forwarded)
+		}
+		workdir := len(mounts) == 2 && strings.Contains(mounts[1], "target=/xapt-work")
+		if workdir != tc.workdir || needsIndexes(tc.args) != tc.indexes {
+			t.Errorf("%q: mounts %q, indexes %t; want workdir %t, indexes %t",
+				tc.args, mounts, needsIndexes(tc.args), tc.workdir, tc.indexes)
+		}
+	}
+}
+
 func TestAPTInputsPreserveArguments(t *testing.T) {
 	dir := t.TempDir()
 	deb := filepath.Join(dir, "tool with spaces.deb")

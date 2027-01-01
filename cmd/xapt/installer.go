@@ -126,6 +126,33 @@ fi
 exit "$status"
 `
 
+// Only the first positional argument selects the operation. Leave validation
+// and the original argument list to APT.
+func aptSubcommand(args []string) string {
+	var command string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--":
+			if command == "" && i+1 < len(args) {
+				return args[i+1]
+			}
+			return command
+		case "-h", "--help", "--version", "-v":
+			return ""
+		case "-o", "--option", "-c", "--config-file", "-t", "--target-release", "--default-release",
+			"-a", "--host-architecture", "-P", "--build-profiles", "-S", "--snapshot",
+			"--solver", "--planner", "--with-source":
+			i++ // Skip a separate option value. Attached values stay in the flag.
+		default:
+			if command == "" && !strings.HasPrefix(arg, "-") {
+				command = arg
+			}
+		}
+	}
+	return command
+}
+
 // File arguments and output directories cross the container boundary the same
 // way as in v0.1.0. All other arguments stay opaque to the launcher.
 func aptInputs(args []string) (mounts, forwarded []string, err error) {
@@ -155,7 +182,7 @@ func aptInputs(args []string) (mounts, forwarded []string, err error) {
 		mounts = append(mounts, "--mount", bind(source, dest, true))
 		forwarded[i] = "/run" + dest
 	}
-	if slices.Contains(args, "download") || slices.Contains(args, "source") {
+	if op := aptSubcommand(args); op == "download" || op == "source" {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return nil, nil, err
@@ -166,17 +193,9 @@ func aptInputs(args []string) (mounts, forwarded []string, err error) {
 }
 
 func needsIndexes(args []string) bool {
-	for _, arg := range args {
-		switch arg {
-		case "-h", "--help", "--version", "-v":
-			return false
-		}
-	}
-	for _, arg := range args {
-		switch arg {
-		case "install", "reinstall", "upgrade", "full-upgrade", "download", "source":
-			return true
-		}
+	switch aptSubcommand(args) {
+	case "install", "reinstall", "upgrade", "full-upgrade", "download", "source":
+		return true
 	}
 	return false
 }
